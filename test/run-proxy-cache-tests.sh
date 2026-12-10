@@ -382,6 +382,30 @@ else
 fi
 stop_proxy
 
+# ---------------------------------------------------------------
+# Test 12: POST /trade/cancel_order forwards a valid id once, rejects bad ids
+# ---------------------------------------------------------------
+echo "" | tee -a "$RESULTS"
+echo "=== TEST 12: POST /trade/cancel_order ===" | tee -a "$RESULTS"
+BRIDGE_PRIVATE_URL="http://localhost:$BRIDGE_PORT/live" BRIDGE_ROUTE_MODE=private run_proxy "http://localhost:5/dead" "$PROXY_LOG"
+reset_bridge
+
+RESP12=$(curl -sS -X POST -H 'Content-Type: application/json' -d '{"order_id":"373785","source":"magi-core"}' -w "\nHTTP_STATUS:%{http_code}" "http://localhost:$PROXY_PORT/trade/cancel_order")
+STATUS12=$(echo "$RESP12" | tail -1 | sed 's/HTTP_STATUS://')
+BODY12=$(echo "$RESP12" | head -1)
+echo "valid id: status=$STATUS12 body=$BODY12" | tee -a "$RESULTS"
+STATUS12B=$(curl -sS -o /dev/null -X POST -H 'Content-Type: application/json' -d '{"order_id":"12;rm"}' -w "%{http_code}" "http://localhost:$PROXY_PORT/trade/cancel_order")
+STATUS12C=$(curl -sS -o /dev/null -X POST -H 'Content-Type: application/json' -d '{}' -w "%{http_code}" "http://localhost:$PROXY_PORT/trade/cancel_order")
+echo "invalid ids: status=$STATUS12B / $STATUS12C" | tee -a "$RESULTS"
+LIVE_POST=$(curl -sS "http://localhost:$BRIDGE_PORT/counts/live" | json_value post)
+
+if [ "$STATUS12" = "200" ] && echo "$BODY12" | grep -q '"order_id":"373785"' && [ "$STATUS12B" = "400" ] && [ "$STATUS12C" = "400" ] && [ "$LIVE_POST" = "1" ]; then
+  echo "TEST 12: PASSED" | tee -a "$RESULTS"
+else
+  echo "TEST 12: FAILED (s=$STATUS12 bad=$STATUS12B/$STATUS12C live_post=$LIVE_POST body=$BODY12)" | tee -a "$RESULTS"
+fi
+stop_proxy
+
 echo "" | tee -a "$RESULTS"
 echo "=== TEST SUMMARY ===" | tee -a "$RESULTS"
 grep -E 'TEST [0-9]+:' "$RESULTS" || true

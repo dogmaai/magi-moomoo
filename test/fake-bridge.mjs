@@ -80,6 +80,13 @@ app.post('/live/place_order', (req, res) => {
   res.json({ success: true, order_id: `fake-${Date.now()}` });
 });
 
+app.post('/live/cancel_order', (req, res) => {
+  counts.live.total++;
+  counts.live.post++;
+  log(`[LIVE] ${req.method} ${req.path} body=${JSON.stringify(req.body)} (total live=${counts.live.total})`);
+  res.json({ success: true, order_id: String(req.body.order_id) });
+});
+
 app.get('/counts/:side', (req, res) => {
   const side = req.params.side;
   res.json(counts[side] || { total: 0, get: 0, post: 0 });
