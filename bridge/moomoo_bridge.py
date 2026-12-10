@@ -89,6 +89,7 @@ from moomoo import (
     TrdSide,
     TrdMarket,
     OrderType,
+    ModifyOrderOp,
     RET_OK,
     SecurityFirm,
     SubType,
@@ -174,7 +175,7 @@ except ValueError:
 # whenever no token is configured.
 BRIDGE_AUTH_TOKEN = os.environ.get("BRIDGE_AUTH_TOKEN", "")
 PUBLIC_BRIDGE_PATHS = {"/health"}
-ORDER_ENDPOINTS = {"/place_order"}
+ORDER_ENDPOINTS = {"/place_order", "/cancel_order"}
 
 # Target sim_acc_type for auto-discovery (per MooMoo support guidance).
 # US market → STOCK_AND_OPTION, HK market → STOCK
@@ -1037,6 +1038,54 @@ def get_order_status(order_id):
         log.exception("[ORDER_STATUS] Exception")
         _reset_trd_ctx()
         return jsonify({"error": str(e)}), 500
+
+
+@app.route("/cancel_order", methods=["POST"])
+def cancel_order():
+    """
+    Request cancellation of a working order (modify_order ModifyOrderOp.CANCEL).
+
+    Request JSON:
+        order_id    str   broker order id (digits)
+
+    Response JSON:
+        success     bool  True = OpenD accepted the cancel request. That is not
+                          proof the order is gone: callers must read
+                          GET /order/<order_id> for the terminal status.
+        order_id    str
+        error       str   on failure
+
+    HTTP 400 = invalid request or a definite OpenD refusal (ret != RET_OK,
+    e.g. the order already filled); HTTP 500 = exception, outcome unknown.
+    """
+    body = request.get_json(force=True, silent=True) or {}
+    order_id = str(body.get("order_id") or "").strip()
+    if not order_id.isdigit():
+        return jsonify({"success": False, "error": "order_id (digits) required"}), 400
+
+    # Same safety gate as /place_order: no REAL broker mutation unless enabled.
+    if IS_REAL and not ALLOW_REAL_ORDERS:
+        log.warning("[CANCEL] Blocked: REAL order operations are disabled")
+        return jsonify({
+            "success": False,
+            "error": "REAL order operations are disabled on this bridge (read-only mode)",
+        }), 403
+
+    try:
+        trd_ctx = _get_trd_ctx()
+        ret, data = trd_ctx.modify_order(
+            ModifyOrderOp.CANCEL, order_id, 0, 0,
+            trd_env=TRD_ENV, acc_id=MOOMOO_ACC_ID,
+        )
+        if ret != RET_OK:
+            log.warning("[CANCEL] order %s refused by OpenD: %s", order_id, data)
+            return jsonify({"success": False, "order_id": order_id, "error": str(data)}), 400
+        log.info("[CANCEL] order %s cancel accepted (trd_env=%s)", order_id, TRD_ENV_STR)
+        return jsonify({"success": True, "order_id": order_id})
+    except Exception as e:
+        log.exception("[CANCEL] Exception during cancel_order")
+        _reset_trd_ctx()
+        return jsonify({"success": False, "order_id": order_id, "error": str(e)}), 500
 
 
 @app.route("/quote", methods=["GET"])
