@@ -383,14 +383,24 @@ fi
 stop_proxy
 
 # ---------------------------------------------------------------
-# Test 12: POST /trade/cancel_order forwards a valid id once, rejects bad ids
+# Test 12: POST /trade/cancel_order forwards a valid id from the trusted SA once; rejects bad ids and other callers
 # ---------------------------------------------------------------
 echo "" | tee -a "$RESULTS"
 echo "=== TEST 12: POST /trade/cancel_order ===" | tee -a "$RESULTS"
+# Platform-verified caller token (Cloud Run strips the signature): claims only.
+CANCEL_AUD="http://localhost:$PROXY_PORT"
+jwt_part() { printf '%s' "$1" | base64 | tr -d '=\n' | tr '/+' '_-'; }
+TOKEN_CLAIMS() { echo "{\"iss\":\"https://accounts.google.com\",\"aud\":\"$CANCEL_AUD\",\"exp\":$(( $(date +%s) + 600 )),\"email_verified\":true,\"email\":\"$1\"}"; }
+TRUSTED_TOKEN="$(jwt_part '{"alg":"none"}').$(jwt_part "$(TOKEN_CLAIMS guard@test.iam)").sig"
+UNTRUSTED_TOKEN="$(jwt_part '{"alg":"none"}').$(jwt_part "$(TOKEN_CLAIMS other@test.iam)").sig"
+GATE_TRUSTED_CALLER_EMAILS=guard@test.iam GATE_OIDC_AUDIENCE="$CANCEL_AUD" \
 BRIDGE_PRIVATE_URL="http://localhost:$BRIDGE_PORT/live" BRIDGE_ROUTE_MODE=private run_proxy "http://localhost:5/dead" "$PROXY_LOG"
 reset_bridge
 
-RESP12=$(curl -sS -X POST -H 'Content-Type: application/json' -d '{"order_id":"373785","source":"magi-core"}' -w "\nHTTP_STATUS:%{http_code}" "http://localhost:$PROXY_PORT/trade/cancel_order")
+STATUS12D=$(curl -sS -o /dev/null -X POST -H 'Content-Type: application/json' -d '{"order_id":"373785"}' -w "%{http_code}" "http://localhost:$PROXY_PORT/trade/cancel_order")
+STATUS12E=$(curl -sS -o /dev/null -X POST -H 'Content-Type: application/json' -H "X-Serverless-Authorization: Bearer $UNTRUSTED_TOKEN" -d '{"order_id":"373785"}' -w "%{http_code}" "http://localhost:$PROXY_PORT/trade/cancel_order")
+echo "untrusted callers: no token=$STATUS12D other SA=$STATUS12E" | tee -a "$RESULTS"
+RESP12=$(curl -sS -X POST -H 'Content-Type: application/json' -H "X-Serverless-Authorization: Bearer $TRUSTED_TOKEN" -d '{"order_id":"373785","source":"magi-core"}' -w "\nHTTP_STATUS:%{http_code}" "http://localhost:$PROXY_PORT/trade/cancel_order")
 STATUS12=$(echo "$RESP12" | tail -1 | sed 's/HTTP_STATUS://')
 BODY12=$(echo "$RESP12" | head -1)
 echo "valid id: status=$STATUS12 body=$BODY12" | tee -a "$RESULTS"
@@ -399,10 +409,11 @@ STATUS12C=$(curl -sS -o /dev/null -X POST -H 'Content-Type: application/json' -d
 echo "invalid ids: status=$STATUS12B / $STATUS12C" | tee -a "$RESULTS"
 LIVE_POST=$(curl -sS "http://localhost:$BRIDGE_PORT/counts/live" | json_value post)
 
-if [ "$STATUS12" = "200" ] && echo "$BODY12" | grep -q '"order_id":"373785"' && [ "$STATUS12B" = "400" ] && [ "$STATUS12C" = "400" ] && [ "$LIVE_POST" = "1" ]; then
+if [ "$STATUS12" = "200" ] && echo "$BODY12" | grep -q '"order_id":"373785"' && [ "$STATUS12B" = "400" ] && [ "$STATUS12C" = "400" ] \
+   && [ "$STATUS12D" = "403" ] && [ "$STATUS12E" = "403" ] && [ "$LIVE_POST" = "1" ]; then
   echo "TEST 12: PASSED" | tee -a "$RESULTS"
 else
-  echo "TEST 12: FAILED (s=$STATUS12 bad=$STATUS12B/$STATUS12C live_post=$LIVE_POST body=$BODY12)" | tee -a "$RESULTS"
+  echo "TEST 12: FAILED (s=$STATUS12 bad=$STATUS12B/$STATUS12C untrusted=$STATUS12D/$STATUS12E live_post=$LIVE_POST body=$BODY12)" | tee -a "$RESULTS"
 fi
 stop_proxy
 
