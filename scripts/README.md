@@ -123,6 +123,7 @@ python3 scripts/moomoo-liquidate.py
 | `MOOMOO_TRADE_PASSWORD_MD5` | *(unset)* | Pre-computed MD5 of the unlock password — alternative to plaintext |
 | `MOOMOO_ALLOW_REAL_ORDERS` | `false` | When `TRD_ENV=REAL`, order placement stays blocked (read-only) unless this is `true` |
 | `MOOMOO_ALLOW_MARGIN` | *(unset)* | REAL-only cash guard (現物のみ). Unset / anything but exactly `true` keeps it **on in REAL**. SIMULATE retains margin/shorts without an override |
+| `SIM_SELL_LIMIT_BUFFER_PCT` | `0.5` | SIMULATE only: a MARKET SELL is sent as a LIMIT this many percent below the bid (falls back to last, then the caller's price), rounded down; clamped to 0–5. BUY still limits at last |
 
 ### REAL (production) trading notes
 
