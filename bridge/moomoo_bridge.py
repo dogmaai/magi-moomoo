@@ -136,6 +136,18 @@ ALLOW_REAL_ORDERS = os.environ.get("MOOMOO_ALLOW_REAL_ORDERS", "false").lower() 
 # Fail-safe: the guard is ON unless MOOMOO_ALLOW_MARGIN is exactly "true" —
 # unset, empty or misspelled keeps it on. See _cash_only_violation().
 CASH_ONLY = os.environ.get("MOOMOO_ALLOW_MARGIN", "").strip().lower() != "true"
+
+
+def _sell_limit_buffer_pct(raw):
+    """SIMULATE auto-limit SELL discount below the bid, in percent (0–5, default 0.5)."""
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return 0.5
+    return min(max(v, 0.0), 5.0) if math.isfinite(v) else 0.5
+
+
+SIM_SELL_LIMIT_BUFFER_PCT = _sell_limit_buffer_pct(os.environ.get("SIM_SELL_LIMIT_BUFFER_PCT", "0.5"))
 # Headroom applied to the reference price of a BUY whose execution price is
 # not fixed by the caller (MARKET), so slippage cannot exceed settled cash.
 REAL_BUY_PRICE_BUFFER = 0.02
@@ -756,21 +768,40 @@ def place_order():
     # Always convert MARKET → LIMIT for paper trading (SIMULATE).
     # MooMoo SDK rejects MARKET orders with "Can only place RTH market
     # orders" — even during apparent RTH on holidays and sometimes on
-    # normal trading days.  Using LIMIT at last-traded price is reliable
-    # in all conditions and behaves identically for paper trading.
+    # normal trading days.
+    # BUY: LIMIT at the last-traded price (unchanged).
+    # SELL: a marketable LIMIT — SIM_SELL_LIMIT_BUFFER_PCT below the bid
+    # (falling back to last, then the caller's hint), rounded DOWN. A SELL
+    # limited at a stale last price sat above the market and never filled
+    # (magi-core#753: 2026-12-04/07 stop-losses 3–6 % above market).
     request_price = price  # caller-supplied hint (e.g. currentPrice from AUTO_CLOSE)
     auto_limit = False
     if order_type == OrderType.MARKET and TRD_ENV == TrdEnv.SIMULATE:
         snapshot_price = 0.0
+        snapshot_bid = 0.0
         try:
             quote_ctx = _get_quote_ctx()
             qret, qdata = quote_ctx.get_market_snapshot([code])
             if qret == RET_OK and len(qdata) > 0:
                 snapshot_price = _safe_float(qdata.iloc[0].get("last_price"))
+                snapshot_bid = _safe_float(qdata.iloc[0].get("bid_price"))
         except Exception as qe:
             log.warning("[ORDER] Quote fetch for auto-limit failed: %s", qe)
 
-        limit_price = snapshot_price if snapshot_price > 0 else request_price
+        if trd_side == TrdSide.SELL:
+            if snapshot_bid > 0:
+                base, source = snapshot_bid, "bid"
+            elif snapshot_price > 0:
+                base, source = snapshot_price, "snapshot"
+            else:
+                base, source = request_price, "request_hint"
+            factor = 1 - SIM_SELL_LIMIT_BUFFER_PCT / 100
+            # Round DOWN to the cent so the discount is never rounded away.
+            limit_price = math.floor(base * factor * 100 + 1e-9) / 100 if base > 0 else 0.0
+            source += f"-{SIM_SELL_LIMIT_BUFFER_PCT:g}%"
+        else:
+            limit_price = snapshot_price if snapshot_price > 0 else request_price
+            source = "snapshot" if snapshot_price > 0 else "request_hint"
         if limit_price > 0:
             # Round to 2 decimals — MooMoo rejects US equity orders whose price
             # has more precision ("The precision of Price ... does not meet the
@@ -778,7 +809,6 @@ def place_order():
             price = round(limit_price, 2)
             order_type = OrderType.NORMAL  # LIMIT
             auto_limit = True
-            source = "snapshot" if snapshot_price > 0 else "request_hint"
             log.info("[ORDER] Auto-converted MARKET→LIMIT@%.2f (%s)", price, source)
         else:
             log.error("[ORDER] Cannot auto-convert MARKET→LIMIT: no price available (snapshot=%.2f, request=%.2f)", snapshot_price, request_price)
