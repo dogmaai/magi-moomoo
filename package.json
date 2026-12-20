@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node bootstrap.js",
     "test": "bash test/tunnel-pattern-test.sh && bash test/run-proxy-cache-tests.sh",
-    "lint": "node --check server.js && python3 -m py_compile bridge/moomoo_bridge.py"
+    "lint": "node --check server.js && python3 -m py_compile bridge/moomoo_bridge.py",
+    "test:okf-drift": "node --test scripts/okf-drift-context.test.cjs"
   },
   "dependencies": {
     "@google-cloud/bigquery": "^7.3.0",
