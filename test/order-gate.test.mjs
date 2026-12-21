@@ -453,3 +453,18 @@ test('concurrent aborts exhaust retries → fail closed', async () => {
   assert.equal(v.allow, false);
   assert.equal(v.code, 'approval_unverifiable');
 });
+
+test('verifyTrustedCaller (cancel_order): only an allowlisted SA token passes', async () => {
+  const verifyIdToken = async (t) => {
+    if (t === 'trusted') return { email: TRUSTED_SA, sub: '1' };
+    if (t === 'other') return { email: 'someone-else@example.iam.gserviceaccount.com' };
+    throw new Error('bad token');
+  };
+  const { gate } = makeGate({ trustedCallerEmails: [TRUSTED_SA], verifyIdToken });
+  assert.ok(await gate.verifyTrustedCaller('trusted', false));
+  assert.equal(await gate.verifyTrustedCaller('other', false), null);
+  assert.equal(await gate.verifyTrustedCaller('garbage', false), null);
+  assert.equal(await gate.verifyTrustedCaller(null, false), null);
+  const { gate: noList } = makeGate({ verifyIdToken });
+  assert.equal(await noList.verifyTrustedCaller('trusted', false), null, 'no allowlist → nobody may cancel');
+});

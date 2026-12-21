@@ -473,6 +473,36 @@ app.post('/trade/place_order', async (req, res) => {
   }
 });
 
+// 注文取消（magi-core: 約定しないまま株を押さえている決済注文の取消）。
+// 取消は新規注文ではないので order-gate の発注チェックは通さないが、呼び出し元は
+// 信頼済みパイプライン SA（GATE_TRUSTED_CALLER_EMAILS）に限る。POST は再試行しない
+// （proxyToBridge）。応答は「取消要求の受理」まで — 取消の確定は呼び出し側が
+// GET /trade/order/:orderId で確認する。
+app.post('/trade/cancel_order', async (req, res) => {
+  const orderId = String((req.body || {}).order_id || '').trim();
+  if (!/^\d+$/.test(orderId)) {
+    return res.status(400).json({ success: false, error: 'order_id (digits) required' });
+  }
+  const platformToken = bearerToken(req.get('x-serverless-authorization'));
+  const idToken = platformToken || bearerToken(req.get('authorization'));
+  if (!(await orderGate.verifyTrustedCaller(idToken, Boolean(platformToken)))) {
+    console.warn('[GATE] cancel_order rejected: caller is not a trusted pipeline SA', orderId);
+    return res.status(403).json({ success: false, error: 'trusted_caller_required' });
+  }
+  try {
+    console.warn('[PROXY] cancel_order', orderId, 'source=' + String((req.body || {}).source || '-').slice(0, 32));
+    const result = await proxyToBridge('/cancel_order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ order_id: orderId }),
+    });
+    res.status(result.status).json(result.body);
+  } catch (e) {
+    console.error('[PROXY] cancel_order error:', e.message);
+    res.status(503).json({ success: false, error: 'moomoo-bridge unreachable', detail: e.message });
+  }
+});
+
 // ポジション取得
 app.get('/trade/positions', async (req, res) => {
   try {
