@@ -15,7 +15,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Mistral code review
+      - name: Mistral OKF drift check
         id: mistral_review
         if: success()
         continue-on-error: true
@@ -45,17 +45,86 @@ jobs:
               return;
             }
 
-            // diff 取得（大きすぎる場合は切り詰め）
+            const {
+              buildCoverageNote,
+              buildOkfContext,
+              prioritizeDiff,
+              rankOkfDocs,
+              readOkfConcepts,
+              selectCollaborationSections,
+            } = require(`${process.env.GITHUB_WORKSPACE}/scripts/okf-drift-context.cjs`);
+
+            // diff 取得（上限を超える場合はコードを優先し、ファイル単位で切る）
             const diffResp = await github.rest.pulls.get({
               owner: repo.owner,
               repo: repo.repo,
               pull_number: pr.number,
               mediaType: { format: 'diff' }
             });
-            let diff = diffResp.data;
+            const fullDiff = diffResp.data;
             const MAX = 30000;
-            if (diff.length > MAX) diff = diff.slice(0, MAX) + '\n... (truncated)';
+            const { diff, partial: partialFiles, omitted: omittedFiles } = prioritizeDiff(fullDiff, MAX);
 
+            // このリポジトリは OKF の pin を持たないため、magi-knowledge（公開
+            // リポジトリ）の main を毎回浅く取得して照合する。system/ と直下の
+            // 文書だけを取り、LILITH 学習用の _lilith_safe/ は取得しない。
+            const fs = require('fs');
+            const { execFileSync } = require('child_process');
+            const OKF_ROOT = `${process.env.RUNNER_TEMP}/magi-knowledge`;
+            let okfRev = '(unknown)';
+            try {
+              execFileSync('git', ['clone', '--quiet', '--depth', '1', '--filter=blob:none', '--sparse', 'https://github.com/dogmaai/magi-knowledge', OKF_ROOT]);
+              execFileSync('git', ['-C', OKF_ROOT, 'sparse-checkout', 'set', 'system']);
+              if (fs.existsSync(`${OKF_ROOT}/_lilith_safe`)) throw new Error('_lilith_safe present after sparse checkout');
+              okfRev = execFileSync('git', ['-C', OKF_ROOT, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+            } catch (e) {
+              console.log(`magi-knowledge fetch failed (${e.message}) — posting without Mistral`);
+            }
+
+            // このリポジトリのサービス文書を先頭に必ず添え、その後に変更行の
+            // 識別子（テーブル名・環境変数名・ジョブ名）を含む文書を続ける。
+            let rankedDocs = [];
+            if (okfRev !== '(unknown)') {
+              try {
+                rankedDocs = rankOkfDocs(fullDiff, readOkfConcepts(OKF_ROOT));
+              } catch (e) {
+                console.log(`OKF identifier scan failed (${e.message}) — service doc only`);
+              }
+            }
+            // 上限は Jun の承認範囲（COLLABORATION.md）。変更には Jun の判断が必要。
+            const PER_DOC = 6000, TOTAL = 30000;
+            const reviewDate = new Date().toISOString().slice(0, 10);
+            const now = new Date().toISOString();
+            const { context: okfContext, attachedDocs, truncatedDocs, omittedDocs, unavailableDocs } = okfRev === '(unknown)'
+              ? { context: '', attachedDocs: [], truncatedDocs: [], omittedDocs: [], unavailableDocs: [] }
+              : buildOkfContext({
+                root: OKF_ROOT,
+                sections: selectCollaborationSections(fullDiff),
+                docs: [...new Set(['system/services/magi-moomoo.md', ...rankedDocs])],
+                perDoc: PER_DOC, total: TOTAL, now,
+                prefix: `\n\n[参考情報: OKF 仕様文書（magi-knowledge main ${okfRev.slice(0, 10)}）]`,
+              });
+
+            const coverageNote = buildCoverageNote({
+              pin: okfRev.slice(0, 10), pinLabel: 'OKF main', attached: attachedDocs, truncatedDocs, omittedDocs, unavailableDocs, partialFiles, omittedFiles,
+            });
+            const postReview = (text) => github.rest.pulls.createReview({
+              owner: repo.owner,
+              repo: repo.repo,
+              pull_number: pr.number,
+              event: 'COMMENT',
+              body: `${marker}\n## 🧠 Mistral OKF ドリフト確認 (\`${process.env.MISTRAL_MODEL}\`)\n\n${text}\n\n${coverageNote}`
+            });
+
+            // 照合する OKF 本文がなければ API を呼ばない。diff を外部に送る意味がなく、
+            // モデルが仕様を推測する余地も残さない。
+            if (!okfContext) {
+              await postReview(okfRev === '(unknown)'
+                ? '**未照合:** OKF を読み込めなかったため、照合していません。'
+                : '**未照合:** 変更に関連する OKF 文書が見つかりませんでした。新しい仕様を含む変更なら、OKF への追記を確認してください。');
+              console.log('No OKF context; posted without calling Mistral');
+              return;
+            }
             const res = await fetch('https://api.mistral.ai/v1/chat/completions', {
               method: 'POST',
               // 推論モデルは応答に時間がかかるため上限を設け、ハングでランナーを占有しない。
@@ -68,10 +137,10 @@ jobs:
                 model: process.env.MISTRAL_MODEL,
                 temperature: 0.2,
                 // 推論モデルは thinking チャンクも max_tokens を消費するため余裕を持たせる
-                max_tokens: 16000,
+                max_tokens: 24000,
                 messages: [
-                  { role: 'system', content: 'あなたはシニアソフトウェアエンジニアです。以下のPull Requestのdiffをレビューし、日本語のMarkdownで回答してください。構成: ## 概要 / ## 良い点 / ## 指摘事項（各項目に重要度: 高/中/低を付記）/ ## 推奨アクション。問題がなければ指摘事項に「なし」と明記してください。' },
-                  { role: 'user', content: `PRタイトル: ${pr.title}\n\n${diff}` }
+                  { role: 'system', content: 'あなたは MAGI の OKF 仕様と実装のドリフトだけを確認する査読者です。Pull Request の diff を、添付の `[OKF: <path>]` 文書（magi-knowledge main の最新リビジョン）と照合し、日本語の Markdown で報告してください。一般的なコードレビューはしません。バグ、セキュリティ、性能、命名、スタイル、テスト不足は、OKF に反する場合を除いて指摘しません。\n\n判定は次の3分類です。\n- **ドリフト**: diff が添付 OKF と矛盾する（閾値、契約、guard 条件、テーブル名、ジョブ名、環境変数、スケジュール、ライフサイクルなど）。OKF の記述と diff の該当箇所を、それぞれ 80 字以内の抜粋で示す。\n- **OKF未定義**: diff が新しい仕様（新しいジョブ、テーブル、カラム、環境変数、スケジュール、挙動）を追加したのに、添付 OKF に記述がない。添付していない文書に記述がある可能性があれば、そう書く。\n- **問題なし**: 上の2つがない。\n\n規則:\n1. 添付文書にない仕様値を推測で引用しない。添付文書以外の仕様の内容や存在を断定しない。\n2. 各文書の見出しのタグを尊重する。`hypothesis, not confirmed spec` の文書との不一致は「仮説との不一致」と明記する。`COLLABORATION.md#...` の `workflow rule, no lifecycle metadata` は運用規則を表し、仮説ではない。この節との不一致は通常の「ドリフト」として報告する。\n3. 仕様と実装のどちらが正しいかを決めない。不一致を示すだけにする。\n4. レビュー実施日は user メッセージ先頭の日付。文書内の日付を自分の知識上の現在日付と比較して「未来」と断定しない。\n5. 関連する指摘がないのに項目を埋めない。添付文書の要約や diff の説明も書かない。\n6. 簡潔に書く。指摘は重要なものから最大 5 件。6 件目以降は列挙せず「他 N 件（分類別の件数）」と1行で書く。同じ原因の指摘は1件にまとめる。各項目は 3 行以内。添付文書にあるかもしれない、という留保は1項目につき1文までにする。\n\n出力形式（この2見出しのみ）:\n## 判定\n`ドリフトあり` / `OKF未定義あり` / `問題なし` のいずれか（複数可）。\n## 指摘\n各項目を「分類 / OKF: パス / 実装: ファイルと該当箇所 / 内容（1〜2文）」の形の箇条書き1項目で書く。指摘がなければ「なし」とだけ書く。' },
+                  { role: 'user', content: `PRタイトル: ${pr.title}\nレビュー実施日(UTC): ${reviewDate}\n\n${diff}${okfContext}` }
                 ]
               })
             });
@@ -108,13 +177,7 @@ jobs:
             // コスト監視用: finish_reason と usage（トークン数のみ、本文は含まない）を記録する。
             console.log('Mistral finish_reason:', choice.finish_reason, 'usage:', JSON.stringify(data.usage || {}));
 
-            await github.rest.pulls.createReview({
-              owner: repo.owner,
-              repo: repo.repo,
-              pull_number: pr.number,
-              event: 'COMMENT',
-              body: `${marker}\n## 🧠 Mistral レビュー (\`${process.env.MISTRAL_MODEL}\`)\n\n${reviewText}`
-            });
+            await postReview(reviewText);
             console.log('Mistral review posted');
 
       # continue-on-error でジョブは緑のままになるため、Mistral レビューが失敗した
