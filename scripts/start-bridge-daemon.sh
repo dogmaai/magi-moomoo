@@ -49,6 +49,8 @@ tunnel_pattern() {
 # Check whether the local bridge and its own tunnel process are alive.
 # TIALA often cannot curl its own public tunnel URL due to hairpin NAT,
 # so use local health checks instead of an external reachability test.
+# /health returns HTTP 200 even when OpenD is down (reporting opend_connected=false),
+# so an OpenD outage alone does not trigger a bridge+cloudflared restart loop.
 check_bridge_alive() {
   if ! curl -sf --max-time 5 "http://localhost:${BRIDGE_PORT}/health" >/dev/null 2>&1; then
     log "Local bridge /health is not responding"

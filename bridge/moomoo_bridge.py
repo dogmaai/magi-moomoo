@@ -50,10 +50,12 @@ import sys
 import math
 import socket
 import time
+import threading
 import logging
 import atexit
 import copy
 import hmac
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from flask import Flask, request, jsonify
@@ -101,6 +103,18 @@ from moomoo import (
 # ---------------------------------------------------------------------------
 OPEND_HOST = os.environ.get("OPEND_HOST", "127.0.0.1")
 OPEND_PORT = int(os.environ.get("OPEND_PORT", "11111"))
+OPEND_HEALTH_PROBE_TIMEOUT_SEC = max(
+    0.1, float(os.environ.get("OPEND_HEALTH_PROBE_TIMEOUT_SEC", "0.5"))
+)
+OPEND_CONNECT_TIMEOUT_SEC = max(
+    0.1, float(os.environ.get("OPEND_CONNECT_TIMEOUT_SEC", "2.0"))
+)
+OPEND_LOCK_TIMEOUT_SEC = max(
+    0.1, float(os.environ.get("OPEND_LOCK_TIMEOUT_SEC", "5.0"))
+)
+OPEND_CALL_TIMEOUT_SEC = max(
+    0.5, float(os.environ.get("OPEND_CALL_TIMEOUT_SEC", "8.0"))
+)
 # SecurityFirm enum. FUTUJP (moomoo Japan) holds the JP production (REAL)
 # comprehensive account; older SDKs may not define every value, so the map is
 # built defensively from whatever the installed SDK exposes.
@@ -229,7 +243,7 @@ if _OTEL_IMPORT_ERROR is not None:
     )
 
 
-class _DualTimezoneLoggingHandler(LoggingHandler):
+class _DualTimezoneLoggingHandler(LoggingHandler if _OTEL else logging.Handler):
     """Prepend JST/ET event timestamps to the OTLP copy of each log record."""
 
     def emit(self, record):
@@ -378,11 +392,163 @@ if pyroscope is not None and os.environ.get("PYROSCOPE_SERVER_ADDRESS"):
         log.warning("[PYROSCOPE] Initialization failed: %s", e)
 
 # ---------------------------------------------------------------------------
-# Context helpers  — lazy-init, reconnect on failure
+# Context helpers  — lazy-init, reconnect on failure, serialized via lock
 # ---------------------------------------------------------------------------
 _trd_ctx = None
 _quote_ctx = None
 _trade_unlocked = False
+
+# moomoo OpenSecTradeContext / OpenQuoteContext are not thread-safe. Flask runs
+# with threaded=True so /health never blocks behind a stalled OpenD call, while
+# all OpenD operations are serialized under _opend_lock.
+_opend_lock = threading.Lock()
+_opend_state_lock = threading.Lock()
+_opend_state = {
+    "last_success_at": None,
+    "last_error_at": None,
+    "last_error": None,
+    "last_call_ok": None,
+}
+
+
+class OpenDUnavailableError(RuntimeError):
+    """Raised when OpenD is unreachable, busy, or timed out."""
+
+
+class OpenDBusyError(OpenDUnavailableError):
+    """Raised when another OpenD call holds the lock past the wait budget."""
+
+
+class OpenDTimeoutError(OpenDUnavailableError):
+    """Raised when an OpenD call exceeds OPEND_CALL_TIMEOUT_SEC."""
+
+
+def _utc_now_iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _record_opend_success():
+    with _opend_state_lock:
+        _opend_state["last_success_at"] = _utc_now_iso()
+        _opend_state["last_call_ok"] = True
+
+
+def _record_opend_error(err):
+    msg = str(err)[:200] if err is not None else "unknown error"
+    with _opend_state_lock:
+        _opend_state["last_error_at"] = _utc_now_iso()
+        _opend_state["last_error"] = msg
+        _opend_state["last_call_ok"] = False
+
+
+def _probe_opend_tcp(timeout=None):
+    """Fast non-locking TCP probe to OpenD. Safe to call from /health."""
+    t = OPEND_HEALTH_PROBE_TIMEOUT_SEC if timeout is None else timeout
+    try:
+        with socket.create_connection((OPEND_HOST, OPEND_PORT), timeout=t):
+            return True
+    except OSError:
+        return False
+
+
+def _ensure_opend_tcp():
+    """Fail fast before instantiating an OpenContext when OpenD is not listening."""
+    try:
+        with socket.create_connection((OPEND_HOST, OPEND_PORT), timeout=OPEND_CONNECT_TIMEOUT_SEC):
+            return
+    except OSError as e:
+        err = f"OpenD {OPEND_HOST}:{OPEND_PORT} unreachable: {e}"
+        _record_opend_error(err)
+        raise OpenDUnavailableError(err) from e
+
+
+def _opend_health_snapshot():
+    """Build non-blocking OpenD connectivity fields for /health."""
+    tcp_reachable = _probe_opend_tcp()
+    with _opend_state_lock:
+        snap = dict(_opend_state)
+    busy = _opend_lock.locked()
+    if not tcp_reachable:
+        connected = False
+        status = "unreachable"
+    elif snap["last_call_ok"] is False:
+        connected = False
+        status = "degraded"
+    elif snap["last_call_ok"] is True:
+        connected = True
+        status = "ok"
+    else:
+        connected = True
+        status = "tcp_reachable"
+    return {
+        "opend_connected": connected,
+        "opend_status": status,
+        "opend_tcp_reachable": tcp_reachable,
+        "opend_busy": busy,
+        "opend_last_success_at": snap["last_success_at"],
+        "opend_last_error_at": snap["last_error_at"],
+        "opend_last_error": snap["last_error"],
+    }
+
+
+@contextmanager
+def _acquire_opend_lock(timeout=None):
+    """Serialize access to OpenD contexts with a bounded wait."""
+    t = OPEND_LOCK_TIMEOUT_SEC if timeout is None else timeout
+    if not _opend_lock.acquire(timeout=t):
+        err = f"OpenD busy (could not acquire lock within {t:g}s)"
+        _record_opend_error(err)
+        raise OpenDBusyError(err)
+    try:
+        yield
+    finally:
+        _opend_lock.release()
+
+
+def _call_opend(fn, timeout=None, reset_on_timeout=None):
+    """Run a read-only OpenD call serialized under _opend_lock with a hard timeout.
+
+    If the call exceeds *timeout*, the HTTP caller gets OpenDTimeoutError
+    immediately while the worker retains _opend_lock until the underlying SDK
+    call unwinds (keeping the non-thread-safe OpenContext serialized) and then
+    resets the context before releasing the lock.
+    """
+    call_timeout = OPEND_CALL_TIMEOUT_SEC if timeout is None else timeout
+    if not _opend_lock.acquire(timeout=OPEND_LOCK_TIMEOUT_SEC):
+        err = f"OpenD busy (could not acquire lock within {OPEND_LOCK_TIMEOUT_SEC:g}s)"
+        _record_opend_error(err)
+        raise OpenDBusyError(err)
+
+    done = threading.Event()
+    timed_out = threading.Event()
+    outcome = {}
+
+    def _worker():
+        try:
+            outcome["value"] = fn()
+        except BaseException as exc:
+            outcome["error"] = exc
+        finally:
+            if timed_out.is_set() and reset_on_timeout is not None:
+                try:
+                    reset_on_timeout()
+                except Exception:
+                    pass
+            _opend_lock.release()
+            done.set()
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+
+    if not done.wait(timeout=call_timeout):
+        timed_out.set()
+        err = f"OpenD call timed out after {call_timeout:g}s"
+        _record_opend_error(err)
+        raise OpenDTimeoutError(err)
+
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("value")
 
 
 def _unlock_trade_if_real(trd_ctx):
@@ -574,6 +740,7 @@ def _get_trd_ctx():
     """
     global _trd_ctx
     if _trd_ctx is None:
+        _ensure_opend_tcp()
         log.info(
             "Connecting trade context → %s:%s (market=%s, firm=%s, env=%s)",
             OPEND_HOST, OPEND_PORT, TRD_MARKET, SECURITY_FIRM, TRD_ENV_STR,
@@ -600,6 +767,7 @@ def _get_quote_ctx():
     """Return (or create) a persistent quote context."""
     global _quote_ctx
     if _quote_ctx is None:
+        _ensure_opend_tcp()
         log.info("Connecting quote context → %s:%s", OPEND_HOST, OPEND_PORT)
         _quote_ctx = OpenQuoteContext(host=OPEND_HOST, port=OPEND_PORT)
     return _quote_ctx
@@ -677,7 +845,7 @@ def _build_snapshot(row) -> dict:
 # ---------------------------------------------------------------------------
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({
+    payload = {
         "status": "ok",
         "service": "moomoo-bridge",
         "opend": f"{OPEND_HOST}:{OPEND_PORT}",
@@ -692,7 +860,9 @@ def health():
         "trade_unlocked": _trade_unlocked,
         "auth_required": bool(BRIDGE_AUTH_TOKEN),
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    })
+    }
+    payload.update(_opend_health_snapshot())
+    return jsonify(payload)
 
 
 @app.route("/place_order", methods=["POST"])
@@ -744,132 +914,139 @@ def place_order():
     order_type = ORDER_TYPE_MAP.get(order_type_str, OrderType.MARKET)
     code = _to_moomoo_code(symbol)
 
-    # Cash-only guard (REAL only): runs after the REAL enable check
-    # and before any order reaches OpenD. Fail-closed — any lookup failure
-    # blocks the order.
-    if IS_REAL and CASH_ONLY:
-        try:
-            violation = _cash_only_violation(
-                _get_trd_ctx(), code, side_str, qty, price, order_type,
-            )
-        except Exception as ge:
-            log.exception("[ORDER] cash-only guard error")
-            _reset_trd_ctx()
-            violation = f"cash-only guard could not verify the order: {ge}"
-        if violation:
-            log.warning("[ORDER] Blocked by cash-only guard (%s): %s %s x%s — %s", TRD_ENV_STR,
-                        side_str, code, qty, violation)
-            return jsonify({
-                "success": False,
-                "error": f"{TRD_ENV_STR} account is cash-only (現物のみ): {violation}",
-                "blocked_by": "cash_only_guard",
-            }), 403
-
-    # Always convert MARKET → LIMIT for paper trading (SIMULATE).
-    # MooMoo SDK rejects MARKET orders with "Can only place RTH market
-    # orders" — even during apparent RTH on holidays and sometimes on
-    # normal trading days.
-    # BUY: LIMIT at the last-traded price (unchanged).
-    # SELL: a marketable LIMIT — SIM_SELL_LIMIT_BUFFER_PCT below the bid
-    # (falling back to last, then the caller's hint), rounded DOWN. A SELL
-    # limited at a stale last price sat above the market and never filled
-    # (magi-core#753: 2026-12-04/07 stop-losses 3–6 % above market).
-    request_price = price  # caller-supplied hint (e.g. currentPrice from AUTO_CLOSE)
-    auto_limit = False
-    if order_type == OrderType.MARKET and TRD_ENV == TrdEnv.SIMULATE:
-        snapshot_price = 0.0
-        snapshot_bid = 0.0
-        try:
-            quote_ctx = _get_quote_ctx()
-            qret, qdata = quote_ctx.get_market_snapshot([code])
-            if qret == RET_OK and len(qdata) > 0:
-                snapshot_price = _safe_float(qdata.iloc[0].get("last_price"))
-                snapshot_bid = _safe_float(qdata.iloc[0].get("bid_price"))
-        except Exception as qe:
-            log.warning("[ORDER] Quote fetch for auto-limit failed: %s", qe)
-
-        if trd_side == TrdSide.SELL:
-            if snapshot_bid > 0:
-                base, source = snapshot_bid, "bid"
-            elif snapshot_price > 0:
-                base, source = snapshot_price, "snapshot"
-            else:
-                base, source = request_price, "request_hint"
-            factor = 1 - SIM_SELL_LIMIT_BUFFER_PCT / 100
-            # Round DOWN to the cent so the discount is never rounded away.
-            limit_price = math.floor(base * factor * 100 + 1e-9) / 100 if base > 0 else 0.0
-            source += f"-{SIM_SELL_LIMIT_BUFFER_PCT:g}%"
-        else:
-            limit_price = snapshot_price if snapshot_price > 0 else request_price
-            source = "snapshot" if snapshot_price > 0 else "request_hint"
-        if limit_price > 0:
-            # Round to 2 decimals — MooMoo rejects US equity orders whose price
-            # has more precision ("The precision of Price ... does not meet the
-            # specification").
-            price = round(limit_price, 2)
-            order_type = OrderType.NORMAL  # LIMIT
-            auto_limit = True
-            log.info("[ORDER] Auto-converted MARKET→LIMIT@%.2f (%s)", price, source)
-        else:
-            log.error("[ORDER] Cannot auto-convert MARKET→LIMIT: no price available (snapshot=%.2f, request=%.2f)", snapshot_price, request_price)
-            return jsonify({"success": False, "error": "No price available for LIMIT conversion; MARKET orders not supported in SIMULATE"}), 400
-
-    log.info(
-        "[ORDER] %s %s x%s type=%s price=%.2f remark=%s",
-        side_str, code, qty, order_type_str, price, remark,
-    )
-
     try:
-        trd_ctx = _get_trd_ctx()
-        ret, data = trd_ctx.place_order(
-            price=price,
-            qty=float(qty),
-            code=code,
-            trd_side=trd_side,
-            order_type=order_type,
-            trd_env=TRD_ENV,
-            acc_id=MOOMOO_ACC_ID,
-            fill_outside_rth=True,
-            remark=remark or None,
-        )
+        with _acquire_opend_lock():
+            # Cash-only guard (REAL only): runs after the REAL enable check
+            # and before any order reaches OpenD. Fail-closed — any lookup failure
+            # blocks the order.
+            if IS_REAL and CASH_ONLY:
+                try:
+                    violation = _cash_only_violation(
+                        _get_trd_ctx(), code, side_str, qty, price, order_type,
+                    )
+                except Exception as ge:
+                    log.exception("[ORDER] cash-only guard error")
+                    _reset_trd_ctx()
+                    violation = f"cash-only guard could not verify the order: {ge}"
+                if violation:
+                    log.warning("[ORDER] Blocked by cash-only guard (%s): %s %s x%s — %s", TRD_ENV_STR,
+                                side_str, code, qty, violation)
+                    return jsonify({
+                        "success": False,
+                        "error": f"{TRD_ENV_STR} account is cash-only (現物のみ): {violation}",
+                        "blocked_by": "cash_only_guard",
+                    }), 403
 
-        if ret != RET_OK:
-            log.error("[ORDER] place_order failed: %s", data)
-            _reset_trd_ctx()
-            return jsonify({"success": False, "error": str(data)}), 500
+            # Always convert MARKET → LIMIT for paper trading (SIMULATE).
+            # MooMoo SDK rejects MARKET orders with "Can only place RTH market
+            # orders" — even during apparent RTH on holidays and sometimes on
+            # normal trading days.
+            # BUY: LIMIT at the last-traded price (unchanged).
+            # SELL: a marketable LIMIT — SIM_SELL_LIMIT_BUFFER_PCT below the bid
+            # (falling back to last, then the caller's hint), rounded DOWN. A SELL
+            # limited at a stale last price sat above the market and never filled
+            # (magi-core#753: 2026-12-04/07 stop-losses 3–6 % above market).
+            request_price = price  # caller-supplied hint (e.g. currentPrice from AUTO_CLOSE)
+            auto_limit = False
+            if order_type == OrderType.MARKET and TRD_ENV == TrdEnv.SIMULATE:
+                snapshot_price = 0.0
+                snapshot_bid = 0.0
+                try:
+                    quote_ctx = _get_quote_ctx()
+                    qret, qdata = quote_ctx.get_market_snapshot([code])
+                    if qret == RET_OK and len(qdata) > 0:
+                        snapshot_price = _safe_float(qdata.iloc[0].get("last_price"))
+                        snapshot_bid = _safe_float(qdata.iloc[0].get("bid_price"))
+                except Exception as qe:
+                    log.warning("[ORDER] Quote fetch for auto-limit failed: %s", qe)
 
-        # data is a DataFrame with order details
-        row = data.iloc[0]
-        order_id = str(row.get("order_id", ""))
-        dealt_avg_price = _safe_float(row.get("dealt_avg_price")) or None
-        dealt_qty = _safe_float(row.get("dealt_qty")) or None
-        order_status = str(row.get("order_status", ""))
+                if trd_side == TrdSide.SELL:
+                    if snapshot_bid > 0:
+                        base, source = snapshot_bid, "bid"
+                    elif snapshot_price > 0:
+                        base, source = snapshot_price, "snapshot"
+                    else:
+                        base, source = request_price, "request_hint"
+                    factor = 1 - SIM_SELL_LIMIT_BUFFER_PCT / 100
+                    # Round DOWN to the cent so the discount is never rounded away.
+                    limit_price = math.floor(base * factor * 100 + 1e-9) / 100 if base > 0 else 0.0
+                    source += f"-{SIM_SELL_LIMIT_BUFFER_PCT:g}%"
+                else:
+                    limit_price = snapshot_price if snapshot_price > 0 else request_price
+                    source = "snapshot" if snapshot_price > 0 else "request_hint"
+                if limit_price > 0:
+                    # Round to 2 decimals — MooMoo rejects US equity orders whose price
+                    # has more precision ("The precision of Price ... does not meet the
+                    # specification").
+                    price = round(limit_price, 2)
+                    order_type = OrderType.NORMAL  # LIMIT
+                    auto_limit = True
+                    log.info("[ORDER] Auto-converted MARKET→LIMIT@%.2f (%s)", price, source)
+                else:
+                    log.error("[ORDER] Cannot auto-convert MARKET→LIMIT: no price available (snapshot=%.2f, request=%.2f)", snapshot_price, request_price)
+                    return jsonify({"success": False, "error": "No price available for LIMIT conversion; MARKET orders not supported in SIMULATE"}), 400
 
-        log.info(
-            "[ORDER] Success: order_id=%s status=%s dealt_price=%s dealt_qty=%s",
-            order_id, order_status, dealt_avg_price, dealt_qty,
-        )
-
-        # For market orders in paper trading, fill may happen instantly
-        # If not filled yet, poll briefly
-        if not dealt_avg_price and order_id:
-            dealt_avg_price, dealt_qty, order_status = _poll_order_fill(
-                trd_ctx, order_id, max_wait=3
+            log.info(
+                "[ORDER] %s %s x%s type=%s price=%.2f remark=%s",
+                side_str, code, qty, order_type_str, price, remark,
             )
 
-        return jsonify({
-            "success": True,
-            "order_id": order_id,
-            "filled_price": dealt_avg_price,
-            "filled_qty": dealt_qty,
-            "status": order_status,
-            "symbol": symbol,
-            "side": side_str,
-            "qty": float(qty),
-        })
+            trd_ctx = _get_trd_ctx()
+            ret, data = trd_ctx.place_order(
+                price=price,
+                qty=float(qty),
+                code=code,
+                trd_side=trd_side,
+                order_type=order_type,
+                trd_env=TRD_ENV,
+                acc_id=MOOMOO_ACC_ID,
+                fill_outside_rth=True,
+                remark=remark or None,
+            )
 
+            if ret != RET_OK:
+                log.error("[ORDER] place_order failed: %s", data)
+                _record_opend_error(data)
+                _reset_trd_ctx()
+                return jsonify({"success": False, "error": str(data)}), 500
+
+            _record_opend_success()
+            # data is a DataFrame with order details
+            row = data.iloc[0]
+            order_id = str(row.get("order_id", ""))
+            dealt_avg_price = _safe_float(row.get("dealt_avg_price")) or None
+            dealt_qty = _safe_float(row.get("dealt_qty")) or None
+            order_status = str(row.get("order_status", ""))
+
+            log.info(
+                "[ORDER] Success: order_id=%s status=%s dealt_price=%s dealt_qty=%s",
+                order_id, order_status, dealt_avg_price, dealt_qty,
+            )
+
+            # For market orders in paper trading, fill may happen instantly
+            # If not filled yet, poll briefly
+            if not dealt_avg_price and order_id:
+                dealt_avg_price, dealt_qty, order_status = _poll_order_fill(
+                    trd_ctx, order_id, max_wait=3
+                )
+
+            return jsonify({
+                "success": True,
+                "order_id": order_id,
+                "filled_price": dealt_avg_price,
+                "filled_qty": dealt_qty,
+                "status": order_status,
+                "symbol": symbol,
+                "side": side_str,
+                "qty": float(qty),
+            })
+
+    except OpenDUnavailableError as oe:
+        log.error("[ORDER] OpenD unavailable: %s", oe)
+        return jsonify({"success": False, "error": str(oe), "opend_unavailable": True}), 503
     except Exception as e:
         log.exception("[ORDER] Exception during place_order")
+        _record_opend_error(e)
         _reset_trd_ctx()
         return jsonify({"success": False, "error": str(e)}), 500
 
@@ -905,17 +1082,23 @@ def get_positions():
         positions  list of {symbol, qty, avg_cost, current_price,
                             unrealized_pnl, market_value, side}
     """
-    try:
+    def _fetch():
         trd_ctx = _get_trd_ctx()
-        ret, data = trd_ctx.position_list_query(
+        return trd_ctx.position_list_query(
             trd_env=TRD_ENV, acc_id=MOOMOO_ACC_ID, refresh_cache=True,
         )
 
+    try:
+        ret, data = _call_opend(_fetch, reset_on_timeout=_reset_trd_ctx)
+
         if ret != RET_OK:
             log.error("[POSITIONS] position_list_query failed: %s", data)
-            _reset_trd_ctx()
+            _record_opend_error(data)
+            with _acquire_opend_lock():
+                _reset_trd_ctx()
             return jsonify({"error": str(data)}), 500
 
+        _record_opend_success()
         positions = []
         for _, row in data.iterrows():
             qty = _safe_float(row.get("qty"))
@@ -941,9 +1124,17 @@ def get_positions():
         log.info("[POSITIONS] Returned %d positions", len(positions))
         return jsonify({"positions": positions})
 
+    except OpenDUnavailableError as oe:
+        log.error("[POSITIONS] OpenD unavailable: %s", oe)
+        return jsonify({"error": str(oe), "opend_unavailable": True}), 503
     except Exception as e:
         log.exception("[POSITIONS] Exception")
-        _reset_trd_ctx()
+        _record_opend_error(e)
+        try:
+            with _acquire_opend_lock():
+                _reset_trd_ctx()
+        except OpenDUnavailableError:
+            pass
         return jsonify({"error": str(e)}), 500
 
 
@@ -965,7 +1156,7 @@ def get_account_info():
         currency        str
         trd_env         str     SIMULATE|REAL the bridge is bound to
     """
-    try:
+    def _fetch():
         trd_ctx = _get_trd_ctx()
         # The account id may still be unresolved (0) if first-connect
         # discovery failed — e.g. OpenD was briefly unreachable. Retry
@@ -975,17 +1166,25 @@ def get_account_info():
         if MOOMOO_ACC_ID <= 0 and not IS_REAL:
             _discover_simulate_acc_id(trd_ctx)
         if MOOMOO_ACC_ID <= 0:
-            log.error("[ACCOUNT] acc_id unresolved (0) — refusing to report account info")
-            return jsonify({"error": "acc_id unresolved: SIMULATE account discovery failed; retry after connectivity recovers"}), 503
-        ret, data = trd_ctx.accinfo_query(
+            return None, None
+        return trd_ctx.accinfo_query(
             trd_env=TRD_ENV, acc_id=MOOMOO_ACC_ID, refresh_cache=True,
         )
 
+    try:
+        ret, data = _call_opend(_fetch, reset_on_timeout=_reset_trd_ctx)
+        if ret is None and MOOMOO_ACC_ID <= 0:
+            log.error("[ACCOUNT] acc_id unresolved (0) — refusing to report account info")
+            return jsonify({"error": "acc_id unresolved: SIMULATE account discovery failed; retry after connectivity recovers"}), 503
+
         if ret != RET_OK:
             log.error("[ACCOUNT] accinfo_query failed: %s", data)
-            _reset_trd_ctx()
+            _record_opend_error(data)
+            with _acquire_opend_lock():
+                _reset_trd_ctx()
             return jsonify({"error": str(data)}), 500
 
+        _record_opend_success()
         row = data.iloc[0]
         total_assets = _safe_float(row.get("total_assets"))
         cash = _safe_float(row.get("us_cash")) or _safe_float(row.get("cash"))
@@ -1015,9 +1214,17 @@ def get_account_info():
         log.info("[ACCOUNT] total=%.2f cash=%.2f mv=%.2f", total_assets, cash, market_val)
         return jsonify(result)
 
+    except OpenDUnavailableError as oe:
+        log.error("[ACCOUNT] OpenD unavailable: %s", oe)
+        return jsonify({"error": str(oe), "opend_unavailable": True}), 503
     except Exception as e:
         log.exception("[ACCOUNT] Exception")
-        _reset_trd_ctx()
+        _record_opend_error(e)
+        try:
+            with _acquire_opend_lock():
+                _reset_trd_ctx()
+        except OpenDUnavailableError:
+            pass
         return jsonify({"error": str(e)}), 500
 
 
@@ -1036,19 +1243,25 @@ def get_order_status(order_id):
         qty             float
         create_time     str
     """
-    try:
+    def _fetch():
         trd_ctx = _get_trd_ctx()
-        ret, data = trd_ctx.order_list_query(
+        return trd_ctx.order_list_query(
             order_id=order_id,
             trd_env=TRD_ENV,
             acc_id=MOOMOO_ACC_ID,
         )
 
+    try:
+        ret, data = _call_opend(_fetch, reset_on_timeout=_reset_trd_ctx)
+
         if ret != RET_OK:
             log.error("[ORDER_STATUS] order_list_query failed: %s", data)
-            _reset_trd_ctx()
+            _record_opend_error(data)
+            with _acquire_opend_lock():
+                _reset_trd_ctx()
             return jsonify({"error": str(data)}), 500
 
+        _record_opend_success()
         if len(data) == 0:
             return jsonify({"error": f"Order {order_id} not found"}), 404
 
@@ -1064,9 +1277,17 @@ def get_order_status(order_id):
             "create_time": str(row.get("create_time", "")),
         })
 
+    except OpenDUnavailableError as oe:
+        log.error("[ORDER_STATUS] OpenD unavailable: %s", oe)
+        return jsonify({"error": str(oe), "opend_unavailable": True}), 503
     except Exception as e:
         log.exception("[ORDER_STATUS] Exception")
-        _reset_trd_ctx()
+        _record_opend_error(e)
+        try:
+            with _acquire_opend_lock():
+                _reset_trd_ctx()
+        except OpenDUnavailableError:
+            pass
         return jsonify({"error": str(e)}), 500
 
 
@@ -1102,19 +1323,30 @@ def cancel_order():
         }), 403
 
     try:
-        trd_ctx = _get_trd_ctx()
-        ret, data = trd_ctx.modify_order(
-            ModifyOrderOp.CANCEL, order_id, 0, 0,
-            trd_env=TRD_ENV, acc_id=MOOMOO_ACC_ID,
-        )
-        if ret != RET_OK:
-            log.warning("[CANCEL] order %s refused by OpenD: %s", order_id, data)
-            return jsonify({"success": False, "order_id": order_id, "error": str(data)}), 400
-        log.info("[CANCEL] order %s cancel accepted (trd_env=%s)", order_id, TRD_ENV_STR)
-        return jsonify({"success": True, "order_id": order_id})
+        with _acquire_opend_lock():
+            trd_ctx = _get_trd_ctx()
+            ret, data = trd_ctx.modify_order(
+                ModifyOrderOp.CANCEL, order_id, 0, 0,
+                trd_env=TRD_ENV, acc_id=MOOMOO_ACC_ID,
+            )
+            if ret != RET_OK:
+                _record_opend_success()
+                log.warning("[CANCEL] order %s refused by OpenD: %s", order_id, data)
+                return jsonify({"success": False, "order_id": order_id, "error": str(data)}), 400
+            _record_opend_success()
+            log.info("[CANCEL] order %s cancel accepted (trd_env=%s)", order_id, TRD_ENV_STR)
+            return jsonify({"success": True, "order_id": order_id})
+    except OpenDUnavailableError as oe:
+        log.error("[CANCEL] OpenD unavailable: %s", oe)
+        return jsonify({"success": False, "order_id": order_id, "error": str(oe), "opend_unavailable": True}), 503
     except Exception as e:
         log.exception("[CANCEL] Exception during cancel_order")
-        _reset_trd_ctx()
+        _record_opend_error(e)
+        try:
+            with _acquire_opend_lock():
+                _reset_trd_ctx()
+        except OpenDUnavailableError:
+            pass
         return jsonify({"success": False, "order_id": order_id, "error": str(e)}), 500
 
 
@@ -1140,15 +1372,21 @@ def get_quote():
 
     code = _to_moomoo_code(symbol)
 
-    try:
+    def _fetch():
         quote_ctx = _get_quote_ctx()
-        ret, data = quote_ctx.get_market_snapshot([code])
+        return quote_ctx.get_market_snapshot([code])
+
+    try:
+        ret, data = _call_opend(_fetch, reset_on_timeout=_reset_quote_ctx)
 
         if ret != RET_OK:
             log.error("[QUOTE] get_market_snapshot failed: %s", data)
-            _reset_quote_ctx()
+            _record_opend_error(data)
+            with _acquire_opend_lock():
+                _reset_quote_ctx()
             return jsonify({"error": str(data)}), 500
 
+        _record_opend_success()
         if len(data) == 0:
             return jsonify({"error": f"No quote data for {symbol}"}), 404
 
@@ -1166,9 +1404,17 @@ def get_quote():
             "timestamp": str(row.get("update_time", "")),
         })
 
+    except OpenDUnavailableError as oe:
+        log.error("[QUOTE] OpenD unavailable: %s", oe)
+        return jsonify({"error": str(oe), "opend_unavailable": True}), 503
     except Exception as e:
         log.exception("[QUOTE] Exception")
-        _reset_quote_ctx()
+        _record_opend_error(e)
+        try:
+            with _acquire_opend_lock():
+                _reset_quote_ctx()
+        except OpenDUnavailableError:
+            pass
         return jsonify({"error": str(e)}), 500
 
 
@@ -1291,15 +1537,21 @@ def get_bars():
     # One clock read so start/end cannot straddle midnight.
     now = datetime.now()
 
-    try:
+    def _fetch():
         quote_ctx = _get_quote_ctx()
-        ret, data = _fetch_latest_bars(quote_ctx, code, now, ktype, limit)
+        return _fetch_latest_bars(quote_ctx, code, now, ktype, limit)
+
+    try:
+        ret, data = _call_opend(_fetch, reset_on_timeout=_reset_quote_ctx)
 
         if ret != RET_OK:
             log.error("[BARS] request_history_kline failed: %s", data)
-            _reset_quote_ctx()
+            _record_opend_error(data)
+            with _acquire_opend_lock():
+                _reset_quote_ctx()
             return jsonify({"error": str(data)}), 500
 
+        _record_opend_success()
         bars = []
         for _, row in data.iterrows():
             bars.append({
@@ -1314,9 +1566,17 @@ def get_bars():
         log.info("[BARS] %s: returned %d bars", symbol, len(bars))
         return jsonify({"symbol": symbol, "bars": bars})
 
+    except OpenDUnavailableError as oe:
+        log.error("[BARS] OpenD unavailable: %s", oe)
+        return jsonify({"error": str(oe), "opend_unavailable": True}), 503
     except Exception as e:
         log.exception("[BARS] Exception")
-        _reset_quote_ctx()
+        _record_opend_error(e)
+        try:
+            with _acquire_opend_lock():
+                _reset_quote_ctx()
+        except OpenDUnavailableError:
+            pass
         return jsonify({"error": str(e)}), 500
 
 
@@ -1330,15 +1590,21 @@ def list_accounts():
     (e.g. the FUTUJP production account) from diagnostics. It now returns every
     account so REAL accounts are discoverable. This endpoint is read-only.
     """
-    try:
+    def _fetch():
         trd_ctx = _get_trd_ctx()
-        ret, data = trd_ctx.get_acc_list()
+        return trd_ctx.get_acc_list()
+
+    try:
+        ret, data = _call_opend(_fetch, reset_on_timeout=_reset_trd_ctx)
 
         if ret != RET_OK:
             log.error("[ACCOUNTS] get_acc_list failed: %s", data)
-            _reset_trd_ctx()
+            _record_opend_error(data)
+            with _acquire_opend_lock():
+                _reset_trd_ctx()
             return jsonify({"error": str(data)}), 500
 
+        _record_opend_success()
         accounts = []
         for _, row in data.iterrows():
             acc_id = int(row.get("acc_id", 0))
@@ -1362,9 +1628,17 @@ def list_accounts():
             "target_sim_acc_type": _SIM_ACC_TYPE_TARGET,
         })
 
+    except OpenDUnavailableError as oe:
+        log.error("[ACCOUNTS] OpenD unavailable: %s", oe)
+        return jsonify({"error": str(oe), "opend_unavailable": True}), 503
     except Exception as e:
         log.exception("[ACCOUNTS] Exception")
-        _reset_trd_ctx()
+        _record_opend_error(e)
+        try:
+            with _acquire_opend_lock():
+                _reset_trd_ctx()
+        except OpenDUnavailableError:
+            pass
         return jsonify({"error": str(e)}), 500
 
 
@@ -1409,7 +1683,7 @@ def get_snapshot():
                 log.warning("[SNAPSHOT] per-symbol snapshot exception for %s: %s", symbol, se)
                 errors.append({"symbol": symbol, "error": str(se)})
 
-    try:
+    def _fetch():
         quote_ctx = _get_quote_ctx()
         snapshots = []
         errors = []
@@ -1444,8 +1718,9 @@ def get_snapshot():
                 # No symbol in the error -> likely connection/session/OpenD
                 # failure. Do not amplify by falling back to per-symbol calls.
                 log.error("[SNAPSHOT] batch get_market_snapshot failed: %s", err)
+                _record_opend_error(err)
                 _reset_quote_ctx()
-                return jsonify({"error": err, "errors": errors}), 500
+                return ("batch_error", err, errors)
 
             # ret == RET_OK but empty result; don't keep looping on the same set.
             log.warning("[SNAPSHOT] batch get_market_snapshot returned empty for %d symbols", len(remaining))
@@ -1459,23 +1734,39 @@ def get_snapshot():
             _per_symbol_snapshots(quote_ctx, remaining, snapshots, errors)
 
         if snapshots:
-            log.info(
-                "[SNAPSHOT] Returned %d snapshots for %d symbols (%d errors)",
-                len(snapshots), len(raw_symbols), len(errors),
-            )
-            return jsonify({
-                "snapshots": snapshots,
-                "count": len(snapshots),
-                "errors": errors,
-            })
+            _record_opend_success()
+            return ("ok", snapshots, errors)
 
         log.error("[SNAPSHOT] All %d symbols failed", len(codes))
+        _record_opend_error("all symbols failed")
         _reset_quote_ctx()
-        return jsonify({"error": "all symbols failed", "errors": errors}), 500
+        return ("all_failed", "all symbols failed", errors)
 
+    try:
+        kind, payload_val, errors = _call_opend(_fetch, reset_on_timeout=_reset_quote_ctx)
+        if kind == "ok":
+            log.info(
+                "[SNAPSHOT] Returned %d snapshots for %d symbols (%d errors)",
+                len(payload_val), len(raw_symbols), len(errors),
+            )
+            return jsonify({
+                "snapshots": payload_val,
+                "count": len(payload_val),
+                "errors": errors,
+            })
+        return jsonify({"error": payload_val, "errors": errors}), 500
+
+    except OpenDUnavailableError as oe:
+        log.error("[SNAPSHOT] OpenD unavailable: %s", oe)
+        return jsonify({"error": str(oe), "opend_unavailable": True}), 503
     except Exception as e:
         log.exception("[SNAPSHOT] Exception")
-        _reset_quote_ctx()
+        _record_opend_error(e)
+        try:
+            with _acquire_opend_lock():
+                _reset_quote_ctx()
+        except OpenDUnavailableError:
+            pass
         return jsonify({"error": str(e)}), 500
 
 
@@ -1499,20 +1790,26 @@ def get_orderbook():
 
     code = _to_moomoo_code(symbol)
 
-    try:
+    def _fetch():
         quote_ctx = _get_quote_ctx()
 
         ret_sub, err_sub = quote_ctx.subscribe([code], [SubType.ORDER_BOOK])
         if ret_sub != RET_OK:
             log.warning("[ORDERBOOK] subscribe failed (may already be subscribed): %s", err_sub)
 
-        ret, data = quote_ctx.get_order_book(code)
+        return quote_ctx.get_order_book(code)
+
+    try:
+        ret, data = _call_opend(_fetch, reset_on_timeout=_reset_quote_ctx)
 
         if ret != RET_OK:
             log.error("[ORDERBOOK] get_order_book failed: %s", data)
-            _reset_quote_ctx()
+            _record_opend_error(data)
+            with _acquire_opend_lock():
+                _reset_quote_ctx()
             return jsonify({"error": str(data)}), 500
 
+        _record_opend_success()
         bids = []
         asks = []
 
@@ -1538,9 +1835,17 @@ def get_orderbook():
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         })
 
+    except OpenDUnavailableError as oe:
+        log.error("[ORDERBOOK] OpenD unavailable: %s", oe)
+        return jsonify({"error": str(oe), "opend_unavailable": True}), 503
     except Exception as e:
         log.exception("[ORDERBOOK] Exception")
-        _reset_quote_ctx()
+        _record_opend_error(e)
+        try:
+            with _acquire_opend_lock():
+                _reset_quote_ctx()
+        except OpenDUnavailableError:
+            pass
         return jsonify({"error": str(e)}), 500
 
 
@@ -1566,9 +1871,9 @@ def get_order_history():
     start = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
     end = datetime.now().strftime("%Y-%m-%d")
 
-    try:
+    def _fetch():
         trd_ctx = _get_trd_ctx()
-        ret, data = trd_ctx.history_order_list_query(
+        return trd_ctx.history_order_list_query(
             trd_env=TRD_ENV,
             acc_id=MOOMOO_ACC_ID,
             code=code_filter,
@@ -1576,11 +1881,17 @@ def get_order_history():
             end=end,
         )
 
+    try:
+        ret, data = _call_opend(_fetch, reset_on_timeout=_reset_trd_ctx)
+
         if ret != RET_OK:
             log.error("[ORDER_HISTORY] history_order_list_query failed: %s", data)
-            _reset_trd_ctx()
+            _record_opend_error(data)
+            with _acquire_opend_lock():
+                _reset_trd_ctx()
             return jsonify({"error": str(data)}), 500
 
+        _record_opend_success()
         orders = []
         for _, row in data.iterrows():
             orders.append({
@@ -1600,9 +1911,17 @@ def get_order_history():
         log.info("[ORDER_HISTORY] Returned %d orders (last %d days)", len(orders), days)
         return jsonify({"orders": orders, "count": len(orders), "days": days})
 
+    except OpenDUnavailableError as oe:
+        log.error("[ORDER_HISTORY] OpenD unavailable: %s", oe)
+        return jsonify({"error": str(oe), "opend_unavailable": True}), 503
     except Exception as e:
         log.exception("[ORDER_HISTORY] Exception")
-        _reset_trd_ctx()
+        _record_opend_error(e)
+        try:
+            with _acquire_opend_lock():
+                _reset_trd_ctx()
+        except OpenDUnavailableError:
+            pass
         return jsonify({"error": str(e)}), 500
 
 
@@ -1618,5 +1937,5 @@ if __name__ == "__main__":
         log.info("OpenD: %s:%s  Market: %s  Env: %s  acc_id: auto-discover (target: %s)", OPEND_HOST, OPEND_PORT, TRD_MARKET, TRD_ENV_STR, _SIM_ACC_TYPE_TARGET)
     if IS_REAL:
         log.warning("REAL trading environment active. real_orders_enabled=%s", IS_REAL and ALLOW_REAL_ORDERS)
-    app.run(host="0.0.0.0", port=port, debug=False, threaded=False)
+    app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
 
